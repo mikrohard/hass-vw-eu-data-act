@@ -154,9 +154,9 @@ async def test_login_stops_at_portal_callback_and_skips_cms_page() -> None:
 
 
 async def test_login_follows_legacy_host_redirect_to_new_portal_callback() -> None:
-    # The registered redirect_uri is still on the legacy host, which 301s to
-    # the new portal. The callback on the new host must be recognised, not
-    # followed through to the CMS landing page.
+    # A redirect_uri on the legacy host is 301'd to the new portal. The
+    # callback on the new host must still be recognised, not followed
+    # through to the CMS landing page.
     legacy_login = f"{LEGACY_BASE_URL}/login?code=abc&state=xyz"
     new_login = f"{BASE_URL}/login?code=abc&state=xyz"
     hop1 = FakeResponse(303, "", AUTHENTICATE_URL, location=legacy_login)
@@ -311,3 +311,63 @@ async def test_login_bad_credentials_still_raises_auth_error() -> None:
 
     with pytest.raises(AuthError):
         await client.async_login()
+
+
+# --- Auth0 Universal Login (SEAT/CUPRA since October 2026, #68) -------------
+
+UNIVERSAL_LOGIN_URL = "https://identity.vwgroup.io/u/login?state=auth0-state"
+
+UNIVERSAL_LOGIN_HTML = """
+<form method="POST" class="_form-login">
+  <input type="hidden" name="state" value="auth0-state"/>
+  <input type="text" name="username" value=""/>
+  <input type="password" name="password"/>
+  <button type="submit" name="action" value="default">Continue</button>
+</form>
+"""
+
+
+async def test_universal_login_posts_credentials_to_own_url() -> None:
+    resume = "https://identity.vwgroup.io/authorize/resume?state=auth0-state"
+    portal_login = f"{BASE_URL}/login?code=abc&state=xyz"
+    hop1 = FakeResponse(302, "", UNIVERSAL_LOGIN_URL, location=resume)
+    hop2 = FakeResponse(302, "", resume, location=portal_login)
+    hop3 = FakeResponse(
+        302, "", portal_login, location=CALLBACK_LOGIN_PATH + "?code=abc&state=xyz"
+    )
+    callback = _callback_response(access_token="jwt")
+    session = FakeSession(
+        [FakeResponse(200, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL), hop1, hop2, hop3, callback]
+    )
+    client = EudaApiClient(session, "user@example.com", "secret")
+
+    await client.async_login()
+
+    method, url, kwargs = session.calls[1]
+    assert (method, url) == ("POST", UNIVERSAL_LOGIN_URL)
+    assert kwargs["data"] == {
+        "state": "auth0-state",
+        "username": "user@example.com",
+        "password": "secret",
+        "action": "default",
+    }
+    assert [u for _, u, _ in session.calls[2:]] == [resume, portal_login, CALLBACK_URL]
+
+
+async def test_universal_login_bad_credentials_is_auth_error() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(200, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL),
+            FakeResponse(400, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL),
+        ]
+    )
+    client = EudaApiClient(session, "user@example.com", "secret")
+
+    with pytest.raises(AuthError, match="check email and password"):
+        await client.async_login()
+
+
+def test_redirect_uri_is_on_new_portal_host() -> None:
+    from custom_components.vw_eu_data_act.const import OIDC_REDIRECT_URI
+
+    assert OIDC_REDIRECT_URI == f"{BASE_URL}/login"
