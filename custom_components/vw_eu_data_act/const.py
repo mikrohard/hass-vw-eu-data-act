@@ -31,10 +31,10 @@ CALLBACK_LOGIN_PATH = "/services/callbacklogin"
 # non-browser clients (it depends on AEM browser session state).
 OIDC_AUTHORIZE_URL = IDENTITY_BASE + "/oidc/v1/authorize"
 OIDC_SCOPE = "openid cars profile"
-# The redirect_uri registered for the OIDC clients is still on the legacy host;
-# the identity provider rejects unregistered URIs, and the legacy host 301s the
-# code on to the new portal, so keep it until the clients are re-registered.
-OIDC_REDIRECT_URI = LEGACY_BASE_URL + "/login"
+# The identity provider accepts the new portal host as redirect_uri (#70).
+# With the legacy host, the code is 301'd on to the new portal, whose callback
+# then answers without an access_token cookie for CUPRA/SEAT, so use the new host.
+OIDC_REDIRECT_URI = BASE_URL + "/login"
 
 # --- Multi-brand configuration --------------------------------------------
 # Each brand has its own client_id and state string for the OIDC flow.
