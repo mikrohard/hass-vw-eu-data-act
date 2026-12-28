@@ -147,7 +147,7 @@ async def run_dump(api, mods, email: str, password: str) -> int:
     try:
         from urllib.parse import urljoin
 
-        authorize_url = client._build_authorize_url()
+        authorize_url = await client._start_portal_login()
         print(f"\nauthorize_url = {authorize_url}")
         async with await client._get(authorize_url) as resp:
             signin_url, signin_html = str(resp.url), await resp.text()
@@ -156,6 +156,10 @@ async def run_dump(api, mods, email: str, password: str) -> int:
         # POST the email only (no password) to reach the password page.
         fields, action = api._login_fields(signin_html)
         print(f"\nstep2 extracted: action={action} fields={sorted(fields)}")
+        if api._is_universal_login(fields):
+            print("\nUniversal login page: email and password are posted together.")
+            print("No credentials were sent. Run without --dump to attempt the full login.")
+            return 0
         fields["email"] = email
         async with session.post(
             urljoin(signin_url, action or ""), data=fields, headers={"User-Agent": api.USER_AGENT}

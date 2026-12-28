@@ -8,24 +8,25 @@ import re
 import uuid
 import zipfile
 from html.parser import HTMLParser
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import aiohttp
 
 from .const import (
     BASE_URL,
     CALLBACK_LOGIN_PATH,
-    LEGACY_BASE_URL,
     DOWNLOAD_PATH,
+    IDENTITY_HOSTS,
+    LEGACY_BASE_URL,
     LIST_PATH,
+    LOGIN_PAGE_PATH,
+    LOGIN_START_PATH,
     METADATA_PATH,
     NO_CONTENT_SUFFIX,
-    OIDC_AUTHORIZE_URL,
-    OIDC_REDIRECT_URI,
-    OIDC_SCOPE,
     RELATION_PATH,
     USER_AGENT,
     VEHICLES_PATH,
+    get_portal_brand,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,10 +63,9 @@ def _is_transient_login_status(status: int) -> bool:
 # Redirect statuses the identity provider / portal use while bouncing the
 # browser back after the credentials POST. All of them are followed with a GET.
 _LOGIN_REDIRECT_STATUSES = frozenset({301, 302, 303})
-# Observed chain is 7 hops (authenticate -> oauth/sso -> consent -> oauth
-# callback/success -> legacy portal /login -> 301 new portal /login ->
-# /services/callbacklogin); anything much longer is a loop.
-_MAX_LOGIN_REDIRECTS = 10
+# Observed chains are around 7 hops, and the universal login may add consent
+# steps; anything much longer is a loop.
+_MAX_LOGIN_REDIRECTS = 20
 # Cookie the portal callback sets once the OIDC code has been exchanged.
 _SESSION_COOKIE = "access_token"
 
@@ -283,12 +283,10 @@ class EudaApiClient:
         self._logged_in = True
 
     async def _do_login(self) -> None:
-        # 1. Start the OIDC flow directly at the identity provider. We build the
-        #    authorize URL ourselves because the portal's
-        #    /services/redirect/authentication servlet returns HTTP 500 for
-        #    non-browser clients.
-        authorize_url = self._build_authorize_url(self._brand)
-        _LOGGER.debug("login step1: authorize url = %s", authorize_url)
+        # 1. Let the portal start the OIDC flow, then open the authorize URL it
+        #    hands out. The portal rejects logins it did not start.
+        authorize_url = await self._start_portal_login()
+        _LOGGER.debug("login step1: authorize url = %s", _redact_query(authorize_url))
         async with await self._get(authorize_url) as resp:
             signin_url = str(resp.url)
             signin_html = await resp.text()
@@ -407,19 +405,31 @@ class EudaApiClient:
             raise AuthError("Login failed - check email and password")
         raise AuthError(f"Login did not complete (ended at {_redact_query(landing)})")
 
-    @staticmethod
-    def _build_authorize_url(brand: str = "volkswagen") -> str:
-        """Construct the OIDC authorize URL (bypasses the broken AEM servlet)."""
-        from .const import get_oidc_client_id, get_oidc_state
-        params = {
-            "client_id": get_oidc_client_id(brand),
-            "response_type": "code",
-            "scope": OIDC_SCOPE,
-            "state": get_oidc_state(brand),
-            "redirect_uri": OIDC_REDIRECT_URI,
-            "prompt": "login",
-        }
-        return f"{OIDC_AUTHORIZE_URL}?{urlencode(params)}"
+    async def _start_portal_login(self) -> str:
+        """Start a login at the portal and return the authorize URL it hands out.
+
+        Also stores the portal's login_nonce cookie in the session jar; without
+        it the callback does not establish a session.
+        """
+        query = urlencode({"brand": get_portal_brand(self._brand), "method": "login"})
+        async with await self._get(
+            f"{BASE_URL}{LOGIN_START_PATH}?{query}",
+            headers={"Referer": BASE_URL + LOGIN_PAGE_PATH},
+            allow_redirects=False,
+        ) as resp:
+            status = resp.status
+            location = urljoin(str(resp.url), resp.headers.get("Location") or "")
+        # No credentials are involved yet, so every failure here is retryable.
+        if status not in _LOGIN_REDIRECT_STATUSES:
+            raise ApiError(f"Portal did not start the login (HTTP {status})", status=status)
+        # The authorize URL is wrapped in a script redirect page (?redirect=...).
+        authorize_url = parse_qs(urlparse(location).query).get("redirect", [location])[0]
+        parsed = urlparse(authorize_url)
+        if parsed.scheme != "https" or parsed.netloc not in IDENTITY_HOSTS:
+            raise ApiError(
+                f"Portal started the login at an unexpected URL ({_redact_query(authorize_url)})"
+            )
+        return authorize_url
 
     # -- authenticated requests -------------------------------------------
 

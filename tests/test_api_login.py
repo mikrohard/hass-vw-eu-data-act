@@ -18,6 +18,8 @@ Two concerns:
 """
 from __future__ import annotations
 
+from urllib.parse import quote
+
 import pytest
 
 from custom_components.vw_eu_data_act.api import ApiError, AuthError, EudaApiClient
@@ -25,6 +27,8 @@ from custom_components.vw_eu_data_act.const import (
     BASE_URL,
     CALLBACK_LOGIN_PATH,
     LEGACY_BASE_URL,
+    LOGIN_PAGE_PATH,
+    LOGIN_START_PATH,
 )
 
 AUTHENTICATE_URL = "https://identity.vwgroup.io/signin-service/v1/x/login/authenticate"
@@ -95,14 +99,41 @@ class FakeResponse:
         return False
 
 
-class FakeSession:
-    """Serves a scripted queue of responses for get/post alike, recording each call."""
+AUTHORIZE_URL = (
+    "https://group.identity.vwgroup.io/authorize?client_id=x%40apps_vw-dilab_com"
+    f"&redirect_uri={quote(BASE_URL + '/login', safe='')}&nonce=n1"
+)
 
-    def __init__(self, responses: list[FakeResponse]) -> None:
+
+def _start_response(authorize_url: str = AUTHORIZE_URL) -> FakeResponse:
+    """The portal's answer to a login start: the authorize URL inside a redirect page."""
+    return FakeResponse(
+        302,
+        "",
+        f"{BASE_URL}{LOGIN_START_PATH}",
+        location=f"{BASE_URL}/content/euda/de/en/redirect.html?redirect={quote(authorize_url, safe='')}",
+    )
+
+
+class FakeSession:
+    """Serves a scripted queue of responses for get/post alike, recording each call.
+
+    The login start at the portal is answered separately and recorded in
+    ``start_calls``, so the queue begins at the identity provider.
+    """
+
+    def __init__(
+        self, responses: list[FakeResponse], start: FakeResponse | None = None
+    ) -> None:
         self._responses = list(responses)
+        self._start = start or _start_response()
+        self.start_calls: list[tuple[str, dict]] = []
         self.calls: list[tuple[str, str, dict]] = []
 
     async def get(self, url, **kwargs) -> FakeResponse:
+        if url.startswith(f"{BASE_URL}{LOGIN_START_PATH}"):
+            self.start_calls.append((url, kwargs))
+            return self._start
         self.calls.append(("GET", url, kwargs))
         return self._responses.pop(0)
 
@@ -198,7 +229,7 @@ async def test_login_callback_server_error_is_retryable(status: int) -> None:
 
 async def test_login_redirect_loop_is_retryable_api_error() -> None:
     loop_url = "https://identity.vwgroup.io/signin-service/v1/x/loop"
-    hops = [FakeResponse(302, "", loop_url, location=loop_url) for _ in range(12)]
+    hops = [FakeResponse(302, "", loop_url, location=loop_url) for _ in range(22)]
     session = FakeSession(_login_responses(*hops))
     client = EudaApiClient(session, "user@example.com", "secret")
 
@@ -206,7 +237,7 @@ async def test_login_redirect_loop_is_retryable_api_error() -> None:
         await client.async_login()
 
     assert not isinstance(excinfo.value, AuthError)
-    assert all(h.released for h in hops[:11])
+    assert all(h.released for h in hops[:21])
 
 
 async def test_login_redirect_without_location_ends_chain() -> None:
@@ -367,7 +398,60 @@ async def test_universal_login_bad_credentials_is_auth_error() -> None:
         await client.async_login()
 
 
-def test_redirect_uri_is_on_new_portal_host() -> None:
-    from custom_components.vw_eu_data_act.const import OIDC_REDIRECT_URI
+# --- Login start at the portal (login_nonce, December 2026) -----------------
 
-    assert OIDC_REDIRECT_URI == f"{BASE_URL}/login"
+
+@pytest.mark.parametrize(
+    ("brand", "portal_brand"),
+    [
+        ("volkswagen", "VOLKSWAGEN_PASSENGER_CARS"),
+        ("audi", "AUDI"),
+        ("skoda", "SKODA"),
+        ("seat", "SEAT"),
+        ("cupra", "CUPRA"),
+    ],
+)
+async def test_login_is_started_at_the_portal(brand: str, portal_brand: str) -> None:
+    session = FakeSession(_login_responses(_callback_response(access_token="jwt")))
+    client = EudaApiClient(session, "user@example.com", "secret", brand)
+
+    await client.async_login()
+
+    [(url, kwargs)] = session.start_calls
+    assert url == f"{BASE_URL}{LOGIN_START_PATH}?brand={portal_brand}&method=login"
+    # The portal answers HTTP 500 without one of its pages as Referer.
+    assert kwargs["headers"]["Referer"] == BASE_URL + LOGIN_PAGE_PATH
+    assert kwargs["allow_redirects"] is False
+    # The authorize URL is used exactly as handed out, nonce included.
+    assert session.calls[0][:2] == ("GET", AUTHORIZE_URL)
+
+
+@pytest.mark.parametrize("status", [200, 403, 404, 500])
+async def test_login_start_failure_is_retryable(status: int) -> None:
+    start = FakeResponse(status, "", f"{BASE_URL}{LOGIN_START_PATH}")
+    session = FakeSession([], start=start)
+    client = EudaApiClient(session, "user@example.com", "secret")
+
+    with pytest.raises(ApiError) as excinfo:
+        await client.async_login()
+
+    assert not isinstance(excinfo.value, AuthError)
+    assert excinfo.value.status == status
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.org/authorize",
+        "http://identity.vwgroup.io/authorize",
+        "https://identity.vwgroup.io.example.org/authorize",
+    ],
+)
+async def test_login_start_rejects_unexpected_identity_host(url: str) -> None:
+    session = FakeSession([], start=_start_response(url))
+    client = EudaApiClient(session, "user@example.com", "secret")
+
+    with pytest.raises(ApiError, match="unexpected URL"):
+        await client.async_login()
+
+    assert session.calls == []
