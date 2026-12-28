@@ -26,9 +26,15 @@ IDENTITY_BASE = "https://identity.vwgroup.io"
 
 CALLBACK_LOGIN_PATH = "/services/callbacklogin"
 
-# OIDC: we build the authorize URL directly instead of using the portal's
-# /services/redirect/authentication servlet, which returns HTTP 500 for
-# non-browser clients (it depends on AEM browser session state).
+# Servlet behind the portal's own login button. It picks the identity service
+# per brand and sets the login_nonce cookie the callback checks (without it the
+# callback sets no access_token). It answers HTTP 500 without a Referer.
+AUTH_START_PATH = "/services/redirect/authentication"
+# Only these hosts may receive the credentials from a portal redirect.
+IDENTITY_HOSTS = frozenset({"identity.vwgroup.io", "group.identity.vwgroup.io"})
+
+# Fallback when the portal gives no usable redirect: build the authorize URL
+# ourselves (classic identity service, no login_nonce).
 OIDC_AUTHORIZE_URL = IDENTITY_BASE + "/oidc/v1/authorize"
 OIDC_SCOPE = "openid cars profile"
 # The identity provider accepts the new portal host as redirect_uri (#70).

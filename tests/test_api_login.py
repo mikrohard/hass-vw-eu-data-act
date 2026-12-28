@@ -21,10 +21,14 @@ from __future__ import annotations
 import pytest
 
 from custom_components.vw_eu_data_act.api import ApiError, AuthError, EudaApiClient
+from urllib.parse import quote
+
 from custom_components.vw_eu_data_act.const import (
+    AUTH_START_PATH,
     BASE_URL,
     CALLBACK_LOGIN_PATH,
     LEGACY_BASE_URL,
+    OIDC_AUTHORIZE_URL,
 )
 
 AUTHENTICATE_URL = "https://identity.vwgroup.io/signin-service/v1/x/login/authenticate"
@@ -111,9 +115,20 @@ class FakeSession:
         return self._responses.pop(0)
 
 
+PORTAL_AUTHORIZE_URL = "https://group.identity.vwgroup.io/authorize?client_id=c&nonce=n"
+
+
+def _portal_start(location: str | None = None, status: int = 302) -> FakeResponse:
+    """Portal login-start servlet: redirects to a page carrying ?redirect=<authorize>."""
+    if location is None:
+        location = f"/de/en/redirect.html?redirect={quote(PORTAL_AUTHORIZE_URL, safe='')}"
+    return FakeResponse(status, "", f"{BASE_URL}{AUTH_START_PATH}", location=location)
+
+
 def _login_responses(*after_credentials: FakeResponse) -> list[FakeResponse]:
-    """Responses _do_login consumes: authorize, identifier, then the credentials chain."""
+    """Responses _do_login consumes: portal start, authorize, identifier, then the credentials chain."""
     return [
+        _portal_start(),
         FakeResponse(200, SIGNIN_HTML, "https://identity.vwgroup.io/signin-service/v1/x/login"),
         FakeResponse(200, AUTHENTICATE_HTML, f"{AUTHENTICATE_URL}?relayState=relay-1"),
         *after_credentials,
@@ -140,15 +155,15 @@ async def test_login_stops_at_portal_callback_and_skips_cms_page() -> None:
     await client.async_login()
 
     methods_and_urls = [(m, u) for m, u, _ in session.calls]
-    assert methods_and_urls[2:] == [
+    assert methods_and_urls[3:] == [
         ("POST", AUTHENTICATE_URL),
         ("GET", f"{BASE_URL}/login?code=abc&state=xyz"),
         ("GET", CALLBACK_URL),
     ]
-    assert all(kw["allow_redirects"] is False for _, _, kw in session.calls[2:])
+    assert all(kw["allow_redirects"] is False for _, _, kw in session.calls[3:])
     # Each hop carries the previous URL as Referer, like a browser would.
-    assert session.calls[3][2]["headers"]["Referer"] == AUTHENTICATE_URL
-    assert session.calls[4][2]["headers"]["Referer"] == f"{BASE_URL}/login?code=abc&state=xyz"
+    assert session.calls[4][2]["headers"]["Referer"] == AUTHENTICATE_URL
+    assert session.calls[5][2]["headers"]["Referer"] == f"{BASE_URL}/login?code=abc&state=xyz"
     assert hop1.released and hop2.released
     assert not callback.released  # handed back to the caller's ``async with``
 
@@ -170,7 +185,7 @@ async def test_login_follows_legacy_host_redirect_to_new_portal_callback() -> No
 
     await client.async_login()
 
-    assert [u for _, u, _ in session.calls[3:]] == [legacy_login, new_login, CALLBACK_URL]
+    assert [u for _, u, _ in session.calls[4:]] == [legacy_login, new_login, CALLBACK_URL]
     assert not callback.released
 
 
@@ -246,6 +261,7 @@ async def test_login_transient_status_on_signin_page_is_retryable(status: int) -
     # broken form / bad credentials.
     session = FakeSession(
         [
+            _portal_start(),
             FakeResponse(status, "", "https://identity.vwgroup.io/signin-service/v1/x/login"),
         ]
     )
@@ -262,6 +278,7 @@ async def test_login_transient_status_on_signin_page_is_retryable(status: int) -
 async def test_login_transient_status_on_identifier_step_is_retryable(status: int) -> None:
     session = FakeSession(
         [
+            _portal_start(),
             FakeResponse(200, SIGNIN_HTML, "https://identity.vwgroup.io/signin-service/v1/x/login"),
             FakeResponse(
                 status,
@@ -337,13 +354,13 @@ async def test_universal_login_posts_credentials_to_own_url() -> None:
     )
     callback = _callback_response(access_token="jwt")
     session = FakeSession(
-        [FakeResponse(200, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL), hop1, hop2, hop3, callback]
+        [_portal_start(), FakeResponse(200, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL), hop1, hop2, hop3, callback]
     )
     client = EudaApiClient(session, "user@example.com", "secret")
 
     await client.async_login()
 
-    method, url, kwargs = session.calls[1]
+    method, url, kwargs = session.calls[2]
     assert (method, url) == ("POST", UNIVERSAL_LOGIN_URL)
     assert kwargs["data"] == {
         "state": "auth0-state",
@@ -351,12 +368,13 @@ async def test_universal_login_posts_credentials_to_own_url() -> None:
         "password": "secret",
         "action": "default",
     }
-    assert [u for _, u, _ in session.calls[2:]] == [resume, portal_login, CALLBACK_URL]
+    assert [u for _, u, _ in session.calls[3:]] == [resume, portal_login, CALLBACK_URL]
 
 
 async def test_universal_login_bad_credentials_is_auth_error() -> None:
     session = FakeSession(
         [
+            _portal_start(),
             FakeResponse(200, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL),
             FakeResponse(400, UNIVERSAL_LOGIN_HTML, UNIVERSAL_LOGIN_URL),
         ]
@@ -371,3 +389,39 @@ def test_redirect_uri_is_on_new_portal_host() -> None:
     from custom_components.vw_eu_data_act.const import OIDC_REDIRECT_URI
 
     assert OIDC_REDIRECT_URI == f"{BASE_URL}/login"
+
+
+# --- Portal login start (login_nonce, #75) ---------------------------------
+
+
+async def test_login_starts_at_portal_and_follows_its_authorize_url() -> None:
+    session = FakeSession(_login_responses(_callback_response(access_token="jwt")))
+    client = EudaApiClient(session, "user@example.com", "secret")
+
+    await client.async_login()
+
+    method, url, kwargs = session.calls[0]
+    assert method == "GET"
+    assert url == f"{BASE_URL}{AUTH_START_PATH}?brand=VOLKSWAGEN_PASSENGER_CARS&method=login"
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["headers"]["Referer"] == f"{BASE_URL}/de/en/login.html"
+    assert session.calls[1][1] == PORTAL_AUTHORIZE_URL
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        _portal_start(status=500),  # no redirect at all
+        _portal_start(location="https://evil.example/authorize?x=1"),  # foreign host
+        _portal_start(location=f"/r.html?redirect={quote('http://identity.vwgroup.io/a')}"),  # not https
+    ],
+)
+async def test_login_falls_back_to_classic_authorize_url(start: FakeResponse) -> None:
+    session = FakeSession(
+        [start, *_login_responses(_callback_response(access_token="jwt"))[1:]]
+    )
+    client = EudaApiClient(session, "user@example.com", "secret")
+
+    await client.async_login()
+
+    assert session.calls[1][1].startswith(OIDC_AUTHORIZE_URL + "?")

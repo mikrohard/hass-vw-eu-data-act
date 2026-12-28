@@ -8,13 +8,19 @@ import re
 import uuid
 import zipfile
 from html.parser import HTMLParser
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import aiohttp
 
 from .const import (
+    AUTH_START_PATH,
     BASE_URL,
+    BRANDS,
     CALLBACK_LOGIN_PATH,
+    DEFAULT_BRAND,
+    DEFAULT_COUNTRY,
+    DEFAULT_LANGUAGE,
+    IDENTITY_HOSTS,
     LEGACY_BASE_URL,
     DOWNLOAD_PATH,
     LIST_PATH,
@@ -180,6 +186,22 @@ def _is_universal_login(fields: dict[str, str]) -> bool:
     return {"state", "username", "password"} <= fields.keys() and "hmac" not in fields
 
 
+def _authorize_url_from_redirect(location: str) -> str | None:
+    """Extract the identity-service URL from the portal's login-start redirect.
+
+    The portal points at a page carrying ``?redirect=<authorize URL>`` that only
+    forwards via JavaScript; a direct redirect is accepted too. Only known https
+    identity hosts are allowed, since the credentials are posted there.
+    """
+    target = location
+    if urlparse(location).netloc in _PORTAL_HOSTS:
+        target = parse_qs(urlparse(location).query).get("redirect", [""])[0]
+    parsed = urlparse(target)
+    if parsed.scheme != "https" or parsed.netloc not in IDENTITY_HOSTS:
+        return None
+    return target
+
+
 def _login_error(html: str) -> str | None:
     """Return a human-readable login error from the page, if present."""
     model = _extract_template_model(html)
@@ -282,13 +304,35 @@ class EudaApiClient:
             raise ApiError(f"Network error during login: {err}") from err
         self._logged_in = True
 
+    async def _portal_authorize_url(self) -> str | None:
+        """Start the login at the portal, like its login button does.
+
+        Sets the ``login_nonce`` cookie in our jar. Returns None when the portal
+        gives no usable redirect.
+        """
+        brand = BRANDS.get(self._brand, BRANDS[DEFAULT_BRAND])["state"]
+        query = urlencode({"brand": brand, "method": "login"})
+        referer = f"{BASE_URL}/{DEFAULT_COUNTRY}/{DEFAULT_LANGUAGE}/login.html"
+        async with await self._get(
+            f"{BASE_URL}{AUTH_START_PATH}?{query}",
+            headers={"Referer": referer, "Accept": "text/html,*/*;q=0.8"},
+            allow_redirects=False,
+        ) as resp:
+            status = resp.status
+            location = resp.headers.get("Location")
+        if status not in _LOGIN_REDIRECT_STATUSES or not location:
+            _LOGGER.warning("Portal login start returned HTTP %s", status)
+            return None
+        return _authorize_url_from_redirect(urljoin(BASE_URL, location))
+
     async def _do_login(self) -> None:
-        # 1. Start the OIDC flow directly at the identity provider. We build the
-        #    authorize URL ourselves because the portal's
-        #    /services/redirect/authentication servlet returns HTTP 500 for
-        #    non-browser clients.
-        authorize_url = self._build_authorize_url(self._brand)
-        _LOGGER.debug("login step1: authorize url = %s", authorize_url)
+        # 1. Start at the portal, which picks the identity service and issues
+        #    the login nonce. Fall back to the self-built URL if that fails.
+        authorize_url = await self._portal_authorize_url()
+        if authorize_url is None:
+            _LOGGER.warning("Portal login start unusable; falling back to classic identity URL")
+            authorize_url = self._build_authorize_url(self._brand)
+        _LOGGER.debug("login step1: authorize url = %s", _redact_query(authorize_url))
         async with await self._get(authorize_url) as resp:
             signin_url = str(resp.url)
             signin_html = await resp.text()

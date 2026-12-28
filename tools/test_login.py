@@ -147,7 +147,7 @@ async def run_dump(api, mods, email: str, password: str) -> int:
     try:
         from urllib.parse import urljoin
 
-        authorize_url = client._build_authorize_url()
+        authorize_url = await client._portal_authorize_url() or client._build_authorize_url()
         print(f"\nauthorize_url = {authorize_url}")
         async with await client._get(authorize_url) as resp:
             signin_url, signin_html = str(resp.url), await resp.text()
