@@ -1,7 +1,7 @@
 {
   "domain": "vw_eu_data_act",
   "name": "VW Group EU Data Act",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "codeowners": [],
   "config_flow": true,
   "dependencies": [],
